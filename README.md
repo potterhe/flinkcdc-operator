@@ -15,3 +15,11 @@ Flink CDC Operator
   - 第一类，专用于处理新增表，进入binlog阶段后，合并进“第二类任务”。具体来说 `scan.startup.mode` 赋值 `initial`；合并进第二类任务时，binlog位点必须保证checkpoint有效的。
   - 第二类，只做增量，可随时销毁任务并从任意 binlog 位置重建任务。`scan.startup.mode` 赋值 `specific-offset`。
 - 基于 [Flink Kubernetes Operator](https://nightlies.apache.org/flink/flink-kubernetes-operator-docs-stable/) 提供的能力，在其之上构建一个控制器，实现“第一类”到“第二类”任务的状态迁移。
+
+> 以上是初始构想。详细设计对其中的表述作了收紧：“合并”指控制面转移逻辑表的所有权，不合并两个 Flink 作业的状态；“任意 binlog 位置”指经适配器认证、仍在日志保留和 schema 窗口内且不低于回收下界的位置；checkpoint 有效本身不能证明跨任务的数据交接安全。交接依据是目标端的持久提交证据。
+
+### 详细设计
+
+- [设计：可重建的增量任务与安全的表交接](docs/design.md)
+
+详细设计说明了为什么不能在两个 Flink 作业之间直接合并状态或依赖 savepoint 中的位点，并给出替代方案：不可变运行、目标代内的带版本写入、完整覆盖证明和所有权转移。它也明确了版本去重不能弥补运行内未持久提交的数据，以及 schema/列策略变化、分片拓扑变化和无继任者停止如何走独立路径。文中还覆盖了表集合生成、敏感列、故障恢复、规模边界和分阶段实现顺序。这是设计草案，不代表相关能力已经实现。
