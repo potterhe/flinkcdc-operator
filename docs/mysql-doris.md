@@ -2,14 +2,14 @@
 
 > 状态：设计草案。本文是[总体设计](design.md)在 Flink CDC MySQL → Doris 场景下的专项说明，不表示相关适配器或控制器已经实现。
 >
-> 讨论以 Flink CDC 3.7.x 的 MySQL source、pipeline-connector-doris 和 Doris Unique Key 表为背景。具体 connector、Doris 版本和配置是否具备某项能力，必须由固定版本的契约测试认证，不能用文档中的一个选项代替探测。
+> 讨论以 Flink CDC 的 MySQL source、pipeline-connector-doris 和 Doris Unique Key 表为背景。本文的 sink 结论覆盖两个已核对的组合：Flink CDC 3.7.x 所依赖的 Doris connector 25.1.0，以及 Flink CDC master（3.8-SNAPSHOT，提交 `0facd80cf3ba4d5c95d0808148e277e54c9b5882`）所依赖的 26.3.0。具体 connector、Doris 版本和配置是否具备某项能力，必须由固定版本的契约测试认证，不能用文档中的一个选项代替探测。
 
 ## 结论
 
-- **控制器不要求 2PC，但不能把原版 3.7 batch-mode 直接当作无 2PC 档位。** 不绑定 2PC 的方向成立，前提是 sink 能做到“checkpoint 不会越过尚未持久、且无法恢复重试的 load”。Flink CDC 3.7 所依赖的 Doris batch writer 在 checkpoint 时只把批次放入异步队列并返回，checkpoint 状态为空；checkpoint 可以先成功，而 load 尚未持久，进程被杀后这批记录不会重放。因而原版 `sink.enable.batch-mode=true` 不满足不丢数保证。无 2PC 档位必须使用改造后的 checkpoint-aware sink/适配器；在这之前，受支持的 3.7 组合只能使用实际生效的 2PC 路径。
+- **控制器不要求 2PC，但不能把原版 batch-mode 直接当作无 2PC 档位；26.3.0 没有改变这一点。** 不绑定 2PC 的方向成立，前提是 sink 能做到“checkpoint 不会越过尚未持久、且无法恢复重试的 load”。3.7 所依赖的 25.1.0 和 master 当前依赖的 26.3.0 都在 checkpoint 时只把批次放入异步队列并返回，`snapshotState` 为空；checkpoint 可以先成功，而 load 尚未持久，进程被杀后这批记录不会重放。26.3.0 虽把实现拆成适配层和共享核心，这条路径仍然存在。因而两个版本的原版 `sink.enable.batch-mode=true` 都不满足不丢数保证。无 2PC 档位必须使用改造后的 checkpoint-aware sink/适配器；原版最终能走的受支持交接路径仍只能是实际生效的 2PC。
 - **Doris uniq key 单独不保证正确。** 唯一键只保证一个键最终有一行，不保证哪一行最后留下。必须让 Doris 按源序版本做条件合并，并通过源适配器注入严格递增、可重放复现的版本；删除也受同一个版本约束。否则至少一次重试和跨任务重叠写会让旧行覆盖新行。
 - **无论是否使用 2PC，Flink checkpoint 和 Doris 提交都是两种事实。** checkpoint 证明源进度、作业恢复边界和阶段状态；Doris 的成功 load/提交记录才证明目标端已落库。2PC 可以在支持它的配置下把二者关联起来，batch 档位则完全不能据此推断目标已提交。
-- **阶段判断可以和元数据释放共用 checkpoint 完成条件，但释放本身不是证据。** Flink CDC 3.7 在 binlog split 已分配、reader 已组装其元数据后，等覆盖它的 checkpoint 成功，才在 `notifyCheckpointComplete` 中清除快照元数据。适配器可以在同一安全性条件下发布阶段证明；即使关闭 `scan.incremental.snapshot.metadata.release.enabled`，阶段判断也必须成立。
+- **阶段判断可以和元数据释放共用 checkpoint 完成条件，但释放本身不是证据。** 3.7 与本次核对的 master 都在 binlog split 已分配、reader 已组装其元数据后，等覆盖它的 checkpoint 成功，才在 `notifyCheckpointComplete` 中清除快照元数据。适配器可以在同一安全性条件下发布阶段证明；即使关闭 `scan.incremental.snapshot.metadata.release.enabled`，阶段判断也必须成立。
 
 ## 三个必须分开的事实
 
@@ -21,9 +21,9 @@
 
 2PC 只在某些配置下把前两类事实中的“checkpoint 已经完成”和 Doris 提交绑定在一起，不改变这张表。在改造后的至少一次批写档位下，第三类事实完全由 Doris 侧的成功 load 和覆盖记录产生。
 
-## Flink CDC 3.7 的实际时序
+## Flink CDC 源码中的实际时序（3.7 与当前 master 检查一致）
 
-以 Flink CDC 3.7 的 MySQL source 实现为准：
+以 Flink CDC 3.7 和本次核对的 master MySQL source 实现为准；两者的元数据释放状态门槛没有变化：
 
 1. 所有快照 split 完成后，`MySqlSnapshotSplitAssigner` 在 `snapshotState` 中记录等待完成的 checkpoint。只有该 checkpoint 的 `notifyCheckpointComplete` 执行后，分配器才进入 snapshot 完成状态。这个门槛保证快照分块的状态和已产出数据已被一个成功 checkpoint 覆盖；目标端是否已经提交仍由 sink 的交付契约决定。
 2. 随后 `MySqlHybridSplitAssigner.createBinlogSplit` 创建 binlog split。它的起始位点 `p` 是已完成快照 split 的高水位最小值；不是最大值，也不是 reader 后来越读越新的当前位置。这个起点可能指向一段已经被快照合并过的日志，所以从 `p` 重放会看到重复变更；这是允许的，由 Doris 的版本合并吸收。
@@ -63,21 +63,32 @@
 | --- | --- | --- | --- | --- |
 | **实际生效的 2PC** | 把数据提交绑定到 checkpoint 的生命周期 | 选中的 sink 必须实际走预留提交再完成事务的路径；仍需顺序列防止跨运行重放回退 | 提交失败后可能整体重试；重试仍是至少一次到达，最终由顺序列吸收 | 已提交事务、目标代、版本区间和完整分片集合组成的覆盖封存 |
 | **checkpoint-aware 的至少一次批写** | checkpoint 记录尚未完成的批次/外发记录，或者等所有相关 load 持久成功后才允许完成；只证明源进度，不把 load 和 checkpoint 原子化 | 一次 checkpoint 周期内可以有多次独立 Stream Load，提交可能先后成功或失败；版本列保证旧写不覆盖新写 | 允许重复 load、跨 checkpoint 重放和先提交后重发；不能承诺零重复 | Doris 成功 load 的持久记录，按完整分片和连续版本区间组成覆盖；不能用 Flink checkpoint 代替 |
-| **原版 3.7 batch sink** | 不保证 checkpoint 不越过未完成 load | 只把批次放入异步队列，不提供可恢复的未提交状态 | 进程被杀后可能同时不在 Doris 也不在重试集合中 | 不满足本设计的无丢数前提，不能作为受支持的交接档位 |
+| **原版 batch sink（25.1.0 / 26.3.0）** | 不保证 checkpoint 不越过未完成 load | 只把批次放入异步队列，不提供可恢复的未提交状态 | 进程被杀后可能同时不在 Doris 也不在重试集合中 | 不满足本设计的无丢数前提，不能作为受支持的交接档位 |
 
 受支持的档位选择属于用户和运行规格，写入清单并在整次运行固定。请求 2PC 而 sink 不具备该能力时必须阻塞，不能悄悄降级成至少一次；反过来，选择至少一次档位时控制器也不能拿 2PC 的完成信号代替 Doris 的提交记录。
 
 ### 2PC 选项必须按“实际生效的 sink”判断
 
-3.7 的 Doris pipeline connector 分别把 `sink.enable-2pc` 和 `sink.enable.batch-mode` 传给执行选项，但 `DorisDataSink` 只要看到 batch mode 就选择 `DorisBatchSink`；batch writer 不产生可提交事务，也不会拒绝同时开启的 2PC 选项。3.7 文档中 batch mode 默认为 true，2PC 默认为 false，所以用户仅设置 `sink.enable-2pc=true` 可能得到一个实际没有 2PC 的运行。
+Flink CDC 的 Doris pipeline connector 分别把 `sink.enable-2pc` 和 `sink.enable.batch-mode` 传给执行选项，但 3.7 和当前 master 的 `DorisDataSink` 都只要看到 batch mode 就选择 `DorisBatchSink`；batch writer 不产生可提交事务，也不会拒绝同时开启的 2PC 选项。两版的 pipeline 默认值都仍是 batch mode 为 true、2PC 为 false，所以用户仅设置 `sink.enable-2pc=true` 可能得到一个实际没有 2PC 的运行。
 
-能力检查必须确认最终创建的 sink 和 writer 真正走事务提交路径，不能只看 2PC 开关。对这个 3.7 组合，实际使用原版 2PC 档位至少要同时选择非 batch 的 sink 并验证 checkpoint/提交结果；只改 `sink.enable-2pc` 不足以满足本设计。具体配置组合必须由实现版本的测试认证，不能由控制器猜测开关是否相互覆盖。
+能力检查必须确认最终创建的 sink 和 writer 真正走事务提交路径，不能只看 2PC 开关。对这两个组合，实际使用原版 2PC 档位至少要同时选择非 batch 的 sink 并验证 checkpoint/提交结果；只改 `sink.enable-2pc` 不足以满足本设计。具体配置组合必须由实现版本的测试认证，不能由控制器猜测开关是否相互覆盖。
+
+### 26.3.0 复核
+
+master 的 pipeline-connector-doris 已把依赖升到 `flink-doris-connector-1.20:26.3.0`，并且代码拆为 Flink 版本适配层和共享核心 `flink-doris-connector-base:26.3.0`。这次升级不改变前面关于原版 batch sink 的结论：
+
+- 适配层 `DorisBatchWriterAdapter` 的 `flush`、`prepareCommit`、`snapshotState` 直接委托给共享核心的 `DorisBatchWriter`。共享核心的 `flush` 仍只调用 `checkpointFlush` 后返回；`snapshotState` 仍返回空列表，`prepareCommit` 仍返回空集合。
+- `checkpointFlush` 会走到带等待标志的 flush 路径，但 `waitAsyncLoadFinish` 的实现只是向队列放入若干 EOF 哨兵；`checkpointFlush` 不在放入后等待 load 线程完成并确认 Doris 提交。放入可能因队列满而阻塞，但这不是等待 Doris 提交。
+- 适配层从 Flink 读取恢复 checkpoint id 并传给核心构造函数；核心当前只是把这个 id 写进日志，没有据此恢复任何未完成批次。它不能把“进程死前未完成 load”变成可重放状态。
+- 26.3.0 的共享核心提供更多写入方式，但 Flink CDC 的 `DorisDataSink` 仍只按 batch mode 在 `DorisBatchSink` 和 `DorisSink` 之间选择，pipeline 配置也没有把这些新写入方式接到可供交接使用的无 2PC 路径。不能因为依赖升级就推断 pipeline sink 获得了 checkpoint-aware 批写能力。
+
+因此 26.3.0 的结论与 25.1.0 相同：原版 batch sink 不是可证明不丢数的至少一次档位；2PC 仍必须确认实际生效的 sink。要把无 2PC 档位变成受支持能力，仍需改造 sink：checkpoint 等相关 load 持久完成，或把未完成批次及重试所需状态保存到 checkpoint/持久外发表。
 
 ### 没有 2PC 时仍要保证不丢数据
 
 “至少一次”不意味着可以丢一批记录。对任意已经进入可恢复 checkpoint 的源进度，它前面的记录必须满足至少一个条件：已经由 Doris 持久提交；仍保存在 checkpoint 覆盖的 Flink 状态、外发表或 sink 的可恢复批次中，恢复后必定重发。如果 checkpoint 已经越过一批只在进程内存里、失败即丢的数据，Doris 的唯一键无法补回缺失行。是否满足这一点取决于具体 connector 版本和配置，不能由“Unique Key 表”这一事实推出。
 
-3.7 自带 writer 的问题正是上面的反例：`DorisBatchWriter.flush()` 在 checkpoint 时调用异步 `checkpointFlush()` 后返回，`snapshotState` 返回空，`prepareCommit` 返回空；它既不等待所有 load 落库，也不把待完成批次放进可恢复状态。`sink.use-cache` 一类缓存或 Doris 的标签去重不能代替“记录仍在 Flink 状态或持久外发表中可重放”。这类记录一旦被 checkpoint 越过，顺序列只能处理到达后的新旧顺序，无法生成从未到达的行。
+25.1.0 和 26.3.0 自带 writer 的问题正是上面的反例：`DorisBatchWriter.flush()` 在 checkpoint 时调用异步 `checkpointFlush()` 后返回，`snapshotState` 返回空，`prepareCommit` 返回空；它既不等待所有 load 落库，也不把待完成批次放进可恢复状态。`sink.use-cache` 一类缓存或 Doris 的标签去重不能代替“记录仍在 Flink 状态或持久外发表中可重放”。这类记录一旦被 checkpoint 越过，顺序列只能处理到达后的新旧顺序，无法生成从未到达的行。
 
 因此，至少一次档位要实现的是**可恢复地重试**，不是依靠 Doris 去重来修补丢数。控制器只能接受 sink 适配器认证的实现，不能把开启 batch-mode 当作能力声明。改造实现至少要满足一种：checkpoint 完成前等待相关 load 的真实持久结果；或把未完成批次、标签和重试所需的输入记录纳入 checkpoint 状态/持久外发记录，恢复后重发。实现者必须用断点、load 失败和进程被杀测试证明：checkpoint 已成功而 load 尚未完成时，恢复后记录仍会到达 Doris；成功的 load 在客户端丢失确认时可以被重新确认或重试。
 
@@ -96,7 +107,7 @@ Doris Unique Key 模型按键保留一行，但默认的覆盖依据是写入到
 - **删除标记必须在旧写入仍可能出现时继续参与比较。** 仅写入带版本的删除行还不够：Doris 的 base/full compaction 如果提前物理清理 `__DORIS_DELETE_SIGN__=1` 的行，之后再来的更低 sequence 插入会被当作新行接受，已删键就复活。这是 Doris 存储层行为，控制器不主动删 tombstone 也阻止不了。当前已报告的上游问题 [apache/doris#69409](https://github.com/apache/doris/issues/69409) 描述了带 sequence 列的 Unique Key 表在 compaction 后出现该路径。因此使用版本收敛档位必须有经过验证的引擎能力：固定到包含修复的版本，或者在受控部署中确保 delete-sign 行会保留到不再存在任何合法旧写入/旧读取；验证不了就不能承诺删除不复活，也不能只靠“控制器不回收”来兜底。该要求与是否使用 2PC 无关。
 - 目标代仍是独立表/别名的单位。顺序列和删除语义是表属性；schema、列策略或分片拓扑变化要创建新目标代，不能通过修改原表的顺序列或其他属性来“升级”。源主从切换后版本不可比较时同理。
 
-这些要求不能由普通 MySQL CDC 记录自动满足。Flink CDC 3.7 的 pipeline-connector-doris 将源表的列和行类型序列化成 Doris load，删除标记按行类型处理；它没有把 binlog 位置变成每个事件都携带、可重放复现的顺序列。Flink Doris Connector 的 batch 模式也不会替用户定义版本。开启 `sink.enable.batch-mode` 只改变了刷写和提交方式，不等于已经具备按源序合并的能力。
+这些要求不能由普通 MySQL CDC 记录自动满足。3.7 和本次核对的 master 中，pipeline-connector-doris 都将源表的列和行类型序列化成 Doris load，删除标记按行类型处理；它没有把 binlog 位置变成每个事件都携带、可重放复现的顺序列。Flink Doris Connector 的 batch 模式也不会替用户定义版本。开启 `sink.enable.batch-mode` 只改变了刷写和提交方式，不等于已经具备按源序合并的能力。
 
 因此，MySQL 源适配器需要增加或保留一个版本列，Doris 表要在创建目标代时设置顺序列，并且在 schema 演化时保护它不被误删或改成不同语义。若使用现成 pipeline connector，必须验证该版本列如何穿过 event schema、表创建和 Stream Load 列映射；仅靠事后在 Doris 表上加一个自有自增列或更新时间列不满足要求。没有稳定键、版本或顺序列能力的组合，应被阻止或走单独的严格切点档位，而不是算作至少一次就自动正确。
 
@@ -123,11 +134,11 @@ Doris Unique Key 模型按键保留一行，但默认的覆盖依据是写入到
 | 元数据释放选项关闭，或释放尚未发生 | `PhaseSeal` 仍应由 binlog 阶段状态和成功 checkpoint 产生；释放不是前置 API。 |
 | checkpoint 成功、证据写入前进程崩溃 | 不存在的证据不能使用。恢复后由进度算子保存的状态重发；写入以 generation/checkpoint 幂等且只在完成后发生。 |
 | `PhaseSeal` 已写但基线/Doris 还没提交 | 可以规划候选，但不能转移所有权。候选可以从 `p` 启动并先写，交接等待 Doris 基线证书和候选覆盖。 |
-| checkpoint 已完成，Doris batch load 仍 pending 或失败 | 源阶段可以前进；Doris 前沿不前进，不能形成覆盖。原版 3.7 batch writer 此时没有可恢复记录，属于丢数，不能声明为受支持。只有改造后的 sink 把这些记录保存在 checkpoint/持久外发表中，或 checkpoint 等它们持久完成后，恢复后才会重发。 |
+| checkpoint 已完成，Doris batch load 仍 pending 或失败 | 源阶段可以前进；Doris 前沿不前进，不能形成覆盖。25.1.0 和 26.3.0 的原版 batch writer 此时都没有可恢复记录，属于丢数，不能声明为受支持。只有改造后的 sink 把这些记录保存在 checkpoint/持久外发表中，或 checkpoint 等它们持久完成后，恢复后才会重发。 |
 | load 已提交，客户端未收到确认或证据丢失 | 按标签向 Doris 查询提交结果并持久化记录；不能用重放次数推测。查询不可用时不能把该批计为已覆盖。 |
 | 旧的 load 在新 load 之后才提交 | 应由顺序列识别并丢弃旧版本；控制器不能靠批次完成的先后假设顺序。相同版本不同内容应报错。 |
 | Doris 成功但过滤/拒绝了部分行 | 该批不是完整覆盖；记录具体拒绝范围并阻塞前沿，不能把 Stream Load 的总体成功当成每一行成功。 |
-| `sink.enable.batch-mode=true` 同时设置 `sink.enable-2pc=true` | 原版 3.7 仍选择 batch sink，不会走 2PC；必须检查实际创建的 sink/writer。请求 2PC 而实际为 batch 时阻塞，不能视为 2PC 档位。 |
+| `sink.enable.batch-mode=true` 同时设置 `sink.enable-2pc=true` | 3.7 和当前 master 仍选择 batch sink，不会走 2PC；必须检查实际创建的 sink/writer。请求 2PC 而实际为 batch 时阻塞，不能视为 2PC 档位。 |
 | 主从切换或分片拓扑变化 | 若适配器不能证明版本仍可比，整个逻辑表用新目标代和完整基线；不能把新时间线的版本和旧代比较。 |
 | 回收 tombstone、Doris compaction 提前清理，或旧读者仍在读 | 即使控制器不清理，Doris 也可能在 base/full compaction 中移除 delete-sign 行并让低 sequence 写入复活已删键。必须验证固定版本的保留机制或修复，并按分区/版本域取写者、恢复点和读者 pin 的下界；不具备该能力就阻止版本收敛档位。 |
 | 只开启 batch-mode 但表没有顺序列 | 这是普通 last-write-wins，不满足版本收敛；阻止或明确标为不提供该保证。 |
@@ -136,15 +147,15 @@ Doris Unique Key 模型按键保留一行，但默认的覆盖依据是写入到
 
 - **MySQL 源适配器**负责阶段控制记录、`p`、逐行顺序版本、源血缘和可重放的 `specific-offset`/恢复令牌；阶段证明只在 checkpoint 完成后发出。若把证明放在元数据释放回调旁，也不能让证明依赖该释放选项。
 - **进度算子**只处理源坐标和 checkpoint 生命周期；它可以在 checkpoint 完成后发布 `PhaseSeal`/水位，但不能据此写入 Doris 已提交前沿。它使用的状态要在恢复后保留可重复发布的依据。
-- **Doris sink 适配器**负责顺序列、删除语义、可追踪的 load 标签和成功提交记录；至少一次批写档位必须新增 checkpoint-aware 的待处理批次/外发重试或完成等待，原版 3.7 batch sink 不能直接承担。2PC 是可选的更强提交方式，不是控制器其他部分的先决条件；选择 2PC 时要校验实际 sink/writer，而不是只看开关。
+- **Doris sink 适配器**负责顺序列、删除语义、可追踪的 load 标签和成功提交记录；至少一次批写档位必须新增 checkpoint-aware 的待处理批次/外发重试或完成等待，25.1.0 和 26.3.0 的原版 batch sink 都不能直接承担。2PC 是可选的更强提交方式，不是控制器其他部分的先决条件；选择 2PC 时要校验实际 sink/writer，而不是只看开关。
 - **控制器**只根据用户选择的交付档位、适配器实际认证的能力和 Doris 目标提交证据推进交接；它不通过 Flink checkpoint、日志或 FKO 状态推断 Doris 已提交，也不把“已经收到 offset”当“已经接管数据”。
 
 ## 验证判据
 
 - **阶段与释放。** 在 `scan.incremental.snapshot.metadata.release.enabled` 开启和关闭两种情况下分别注入 checkpoint 失败、checkpoint 完成后崩溃和重复通知；`PhaseSeal` 不得在包含 binlog 状态的成功 checkpoint 前出现，且不能只在释放发生时出现。
 - **起点。** 验证 `p` 等于已完成快照高水位的最小值；用 `p` 启动候选时会出现重复但最终收敛。检查实现没有把快速变化的 reader 游标或指标值当启动位点。
-- **至少一次不丢（针对改造后的 sink）。** 先复现原版 batch writer 的缺口：checkpoint 成功时 load 尚未落库，然后杀进程，证明原版不能作为受支持档位。对改造后的 sink，在同一个 checkpoint 周期内多次 flush、load 成功后进程被杀、load 已提交但确认丢失、checkpoint 已过而 load 失败时，最终 Doris 收到所有应处理的行。该测试不能只断言“不重复”；必须对照源提交序检查没有缺口，且允许重复 load。
-- **实际提交模式。** 配置 `batch-mode=true` 与 `enable-2pc=true` 时验证控制器没有把请求的 2PC 当成已经生效；只有实际 sink/writer 进入事务提交流程并通过提交测试才允许该档位。
+- **至少一次不丢（针对改造后的 sink）。** 分别在 3.7/25.1.0 和 master/26.3.0 上复现原版 batch writer 的缺口：checkpoint 成功时 load 尚未落库，然后杀进程，证明原版不能作为受支持档位。对改造后的 sink，在同一个 checkpoint 周期内多次 flush、load 成功后进程被杀、load 已提交但确认丢失、checkpoint 已过而 load 失败时，最终 Doris 收到所有应处理的行。该测试不能只断言“不重复”；必须对照源提交序检查没有缺口，且允许重复 load。
+- **实际提交模式。** 在两个版本中配置 `batch-mode=true` 与 `enable-2pc=true` 时验证控制器没有把请求的 2PC 当成已经生效；只有实际 sink/writer 进入事务提交流程并通过提交测试才允许该档位。
 - **顺序正确。** 让旧 load 在新 load 后提交、重复提交同版本、删除后重放旧插入、快照行晚于增量行提交；最终键值和删除状态只能前进，不能回退。关闭顺序列时必须明确拒绝或标记为无此保证。
 - **证据完整。** 单个 load 成功不能自动推进前沿；缺分区、版本区间不连续、存在 pending load 或存在被过滤行时都要保留缺口。2PC 关闭时，不能把源 checkpoint 当成 Doris 提交凭证。
 - **回收与删除复活。** 存在延迟恢复的运行、批次、允许的旧起点或读快照 pin 时，删除标记必须继续参与比较；还要验证 Doris 自己的 base/full compaction 不会在所需窗口内移除 delete-sign 行。用一个已删除键加更小 sequence 的迟到写入复现保留机制是否生效，不能只检查控制器没有调用清理。没有能力证明时只能使用新目标代或阻止该档位。
@@ -152,10 +163,14 @@ Doris Unique Key 模型按键保留一行，但默认的覆盖依据是写入到
 ## 参考
 
 - [FLINK-40697：释放已完成的增量快照分片元数据](https://issues.apache.org/jira/browse/FLINK-40697)
+- [本次核对的 Flink CDC master 提交（3.8-SNAPSHOT，2026-12-26）](https://github.com/apache/flink-cdc/commit/0facd80cf3ba4d5c95d0808148e277e54c9b5882)
+- [同一提交中 Doris pipeline connector 的 26.3.0 依赖声明](https://github.com/apache/flink-cdc/blob/0facd80cf3ba4d5c95d0808148e277e54c9b5882/flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-doris/pom.xml)
 - [Flink CDC 3.7：MySQL source 的元数据释放选项](https://nightlies.apache.org/flink/flink-cdc-docs-release-3.7/docs/connectors/flink-sources/mysql-cdc/)
 - [Flink CDC 3.7：Doris pipeline connector 及其 batch/2PC 配置](https://nightlies.apache.org/flink/flink-cdc-docs-release-3.7/docs/connectors/pipeline-connectors/doris/)
 - [Flink CDC 3.7：MySQL `MySqlHybridSplitAssigner` 的 binlog split 分配和元数据释放时序](https://github.com/apache/flink-cdc/blob/release-3.7/flink-cdc-connect/flink-cdc-source-connectors/flink-connector-mysql-cdc/src/main/java/org/apache/flink/cdc/connectors/mysql/source/assigners/MySqlHybridSplitAssigner.java)
 - [Flink CDC 3.7：Doris pipeline sink 的列和行类型序列化](https://github.com/apache/flink-cdc/blob/release-3.7/flink-cdc-connect/flink-cdc-pipeline-connectors/flink-cdc-pipeline-connector-doris/src/main/java/org/apache/flink/cdc/connectors/doris/sink/DorisEventSerializer.java)
 - [Flink CDC 3.7 Doris connector 所依赖的 25.1.0 batch writer](https://github.com/apache/doris-flink-connector/blob/25.1.0/flink-doris-connector/src/main/java/org/apache/doris/flink/sink/batch/DorisBatchWriter.java)
+- [Doris connector 26.3.0 `flink-doris-connector-base` 源码包](https://repo1.maven.org/maven2/org/apache/doris/flink-doris-connector-base/26.3.0/flink-doris-connector-base-26.3.0-sources.jar)
+- [Doris connector 26.3.0 Flink 1.20 适配层源码包](https://repo1.maven.org/maven2/org/apache/doris/flink-doris-connector-1.20/26.3.0/flink-doris-connector-1.20-26.3.0-sources.jar)
 - [Doris Unique Key 模型与 sequence 列](https://doris.apache.org/docs/4.x/key-features/unique-key/)
 - [Apache Doris #69409：compaction 清除 delete-sign 后低 sequence 写入使已删键复活](https://github.com/apache/doris/issues/69409)
