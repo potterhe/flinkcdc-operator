@@ -21,5 +21,8 @@ Flink CDC Operator
 ### 详细设计
 
 - [设计：可重建的增量任务与安全的表交接](docs/design.md)
+- [MySQL → Doris：源阶段、checkpoint 与落库提交](docs/mysql-doris.md)
 
 详细设计说明了为什么不能在两个 Flink 作业之间直接合并状态或依赖 savepoint 中的位点，并给出替代方案：不可变运行、目标代内的带版本写入、完整覆盖证明和所有权转移。它也明确了版本去重不能弥补运行内未持久提交的数据，以及 schema/列策略变化、分片拓扑变化和无继任者停止如何走独立路径。文中还覆盖了表集合生成、敏感列、故障恢复、规模边界和分阶段实现顺序。这是设计草案，不代表相关能力已经实现。
+
+MySQL → Doris 专项设计说明了如何从 MySQL source 的成功 checkpoint 确认进入 binlog 阶段及其安全起点，如何与该 checkpoint 上的元数据释放共用完成条件但不依赖释放选项，以及取消 2PC 需要的数据面无损重试和 Doris 提交证据。它也指出原版 3.7 batch writer 不满足该前提，以及仅依赖 batch-mode、2PC 开关或唯一键时缺少的保证。
