@@ -20,6 +20,11 @@ Flink CDC Operator
 - Doris 端有多种写入模式，不强制绑定checkpoint+2pc，将选择权留给用户。pipeline-connector-doris 提供了 `sink.enable.batch-mode` 选项，它允许在一次checkpoint周期内做多次streamload提交，不是“精确一次”语义。
 
 
+### operator-sdk init
+
+operator-sdk version v1.42.3
+
 ```
-operator-sdk init --domain flink.apache.org --repo github.com/potterhe/flinkcdc-operator
+operator-sdk init --domain apache.org --repo github.com/potterhe/flinkcdc-operator
+operator-sdk create api --group flink --version v1alpha1 --kind FlinkCDC --resource --controller
 ```

@@ -1,0 +1,9 @@
+apiVersion: flink.apache.org/v1alpha1
+kind: FlinkCDC
+metadata:
+  labels:
+    app.kubernetes.io/name: flinkcdc-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: flinkcdc-sample
+spec:
+  # TODO(user): Add fields here
