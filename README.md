@@ -18,3 +18,8 @@ Flink CDC Operator
 #### 实现的一些技术细节
 - `source.server-id` 的分配不能重叠。
 - Doris 端有多种写入模式，不强制绑定checkpoint+2pc，将选择权留给用户。pipeline-connector-doris 提供了 `sink.enable.batch-mode` 选项，它允许在一次checkpoint周期内做多次streamload提交，不是“精确一次”语义。
+
+
+```
+operator-sdk init --domain flink.apache.org --repo github.com/potterhe/flinkcdc-operator
+```
